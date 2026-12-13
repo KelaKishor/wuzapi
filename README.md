@@ -78,7 +78,9 @@ you can use to alter behaviour
 * -autopresence : automatic presence after connecting, either available (default) or unavailable
 * -proxypoolfallback : when every proxy pool entry is full, either block (default, refuse to connect) or direct (connect without a proxy)
 * -skipmedia : Skip downloading media from messages
+* -skipcontacts : Do not store contacts and chat settings synced from WhatsApp (see [Contact data minimization](#contact-data-minimization))
 * -wadebug : enable whatsmeow debug, either INFO or DEBUG levels are suported
+* -webhookverifytls : verify the TLS certificate of webhook receivers (default false, see [Webhook TLS verification](#webhook-tls-verification))
 
 * -sslcertificate : SSL Certificate File
 * -sslprivatekey : SSL Private Key File
@@ -122,6 +124,29 @@ WUZAPI_ADMIN_TOKEN=your_admin_token_here
 WUZAPI_GLOBAL_ENCRYPTION_KEY=your_32_byte_encryption_key_here
 WUZAPI_GLOBAL_HMAC_KEY=your_global_hmac_key_here
 ```
+
+#### User token uniqueness upgrade
+
+Migration 18 adds a unique index on `users.token` for SQLite and PostgreSQL.
+It does not rotate tokens, delete accounts, or choose an owner for a shared token.
+If any token is duplicated (including an empty token), startup stops before the
+migration is recorded and reports up to 20 affected user IDs without printing tokens.
+
+Before upgrading, identify affected accounts without displaying their credentials:
+
+```sql
+SELECT id FROM users
+WHERE token IN (SELECT token FROM users GROUP BY token HAVING COUNT(*) > 1)
+ORDER BY id;
+```
+
+Assign distinct, nonblank tokens to the affected accounts using the previous
+version's admin update API before the upgrade, or a parameterized database update
+while the service is stopped. Update the affected integrations to use their new
+tokens, then restart; the migration safely retries. Back up the database before
+maintenance. Existing distinct tokens are preserved byte for byte. Authentication
+rejects empty and whitespace-only credentials, including legacy entries in cache.
+Concurrent user creation and token edits that collide return HTTP `409`.
 
 #### Optional Settings
 
@@ -235,6 +260,10 @@ WUZAPI_GLOBAL_WEBHOOK= # Global webhook URL for all instances
 WUZAPI_AUTO_PRESENCE=available # use unavailable to preserve primary-phone push notifications
 WUZAPI_PROXY_POOL_FALLBACK=block # use direct to connect without a proxy when the proxy pool is full
 WUZAPI_HISTORY_TRIM_INTERVAL=1 # trim a chat's history on every Nth saved message
+WUZAPI_STARTUP_CONNECT_GAP= # e.g. 10m: connect the sessions one at a time at startup (empty or 0: all at once)
+WUZAPI_STARTUP_CONNECT_FIRST= # comma-separated user names that connect first
+WUZAPI_STARTUP_CONNECT_UNTIL= # RFC3339 time: the gap applies only to a start before it
+WUZAPI_WEBHOOK_VERIFY_TLS=false # use true to verify webhook receivers' TLS certificates
 ```
 
 `WUZAPI_AUTO_PRESENCE` controls the presence announced after a session connects or
@@ -246,6 +275,42 @@ client offline so WhatsApp continues sending push notifications to the primary p
 enabled proxies but all of them are at capacity. The default `block` refuses the connect
 with `503`, so a number never silently connects from the host IP. Set it to `direct` to
 connect without a proxy instead; nothing is saved, so the next connect tries the pool again.
+
+### Staged startup connect
+
+At startup WuzAPI reconnects every session that was connected at shutdown, all in the
+same second. With many sessions this can open all connections at once, which WhatsApp or
+a shared proxy may not accept well. Set `WUZAPI_STARTUP_CONNECT_GAP` to connect them one
+at a time instead: the first session connects at once and each next one connects the
+gap after the previous one started.
+
+```
+WUZAPI_STARTUP_CONNECT_GAP=10m
+WUZAPI_STARTUP_CONNECT_FIRST=alpha,beta
+WUZAPI_STARTUP_CONNECT_UNTIL=2026-12-31T00:00:00Z
+```
+
+* `WUZAPI_STARTUP_CONNECT_GAP`: a Go duration such as `30s` or `10m`, at most `24h`. Unset,
+  empty or `0` keeps the default behavior (all sessions at once). A value that is set but
+  invalid (for example `10min`, or a negative number) logs one error and uses `10m`, so a
+  typo does not turn the staging off.
+* `WUZAPI_STARTUP_CONNECT_FIRST`: comma-separated user names (`users.name`) that connect first,
+  in that order. Every other session follows, sorted by name. A name that matches no
+  connected user is ignored with a warning. It has no effect without a gap.
+* `WUZAPI_STARTUP_CONNECT_UNTIL`: an RFC3339 time that makes the gap a one-shot window.
+  When set, the gap applies only to a process that starts before that time; a later start
+  connects every session at once. Unset or empty: the gap applies at every start. An invalid
+  value logs one error and the gap applies. It is read once at startup and ignored without a gap.
+
+The sessions connect in a background goroutine, so `/health` and the HTTP server do not
+wait. With N sessions the last one connects (N-1) times the gap after the start. A session
+that waits answers sends with `no session`; WhatsApp keeps what it missed and delivers it
+after the session connects. While a session waits, `/session/status` and its row in
+`/admin/users` report `connected: false` plus `startupPending: true` and `startupConnectAt`
+(an RFC3339 estimate). At its turn a session is read again from the database and goes through the
+same reservation as `/session/connect`: a session that was connected or disconnected in the
+meantime is skipped and does not use up a gap. `POST /session/disconnect` on a waiting
+session cancels its turn and clears `connected`. The loop stops on SIGTERM or SIGINT.
 
 ### Closed-socket recovery
 
@@ -278,6 +343,11 @@ recovery completes.
 Set `WUZAPI_APPSTATE_RECOVERY=false` or pass `-appstaterecovery=false` to disable it
 (enabled by default). The environment variable overrides the flag.
 
+If the phone never repairs a collection, `POST /session/appstate/reset` asks it to
+reset that collection as a last resort. This logs out every linked device of the
+account, which must then be linked again; it is never sent automatically. See
+[API.md](API.md#reset-app-state-collections).
+
 ### RabbitMQ Integration
 WuzAPI supports sending WhatsApp events to a RabbitMQ queue for global event distribution. When enabled, all WhatsApp events will be published to the specified queue regardless of individual user webhook configurations.
 
@@ -294,6 +364,16 @@ When enabled:
 * Events will include the userId and instanceName
 * This works alongside webhook configurations - events will be sent to both RabbitMQ and any configured webhooks
 * The integration is global and affects all instances
+
+### Webhook TLS verification
+
+By default, webhook deliveries do not verify the receiver's TLS certificate, so
+existing deployments that post to receivers with self-signed certificates keep
+working. Without verification, anyone on the network path can impersonate the
+receiver and read or alter every event. Set `WUZAPI_WEBHOOK_VERIFY_TLS=true` (or
+`-webhookverifytls`) to verify certificates against the system's trusted roots;
+`.env.sample` enables it for new installations. A receiver with a self-signed or
+private CA certificate then needs that CA in the container's or host's trust store.
 
 ### Webhook Security with HMAC
 
@@ -473,22 +553,28 @@ go build .
     </a>
   </td>
 <td align="center">
-    <a href="https://github.com/xenodium">
-      <img src="https://avatars.githubusercontent.com/u/8107219?v=4" width="100px;" style="border-radius:50%;"/><br />
-      <sub><b>xenodium</b></sub>
-    </a>
-  </td>
-</tr><tr>
-<td align="center">
     <a href="https://github.com/ThiagoBauken">
       <img src="https://avatars.githubusercontent.com/u/107090829?v=4" width="100px;" style="border-radius:50%;"/><br />
       <sub><b>ThiagoBauken</b></sub>
     </a>
   </td>
+</tr><tr>
 <td align="center">
-    <a href="https://github.com/ramon-victor">
-      <img src="https://avatars.githubusercontent.com/u/13617054?v=4" width="100px;" style="border-radius:50%;"/><br />
-      <sub><b>ramon-victor</b></sub>
+    <a href="https://github.com/xenodium">
+      <img src="https://avatars.githubusercontent.com/u/8107219?v=4" width="100px;" style="border-radius:50%;"/><br />
+      <sub><b>xenodium</b></sub>
+    </a>
+  </td>
+<td align="center">
+    <a href="https://github.com/marceloangelim">
+      <img src="https://avatars.githubusercontent.com/u/82295660?v=4" width="100px;" style="border-radius:50%;"/><br />
+      <sub><b>marceloangelim</b></sub>
+    </a>
+  </td>
+<td align="center">
+    <a href="https://github.com/bernardoruz">
+      <img src="https://avatars.githubusercontent.com/u/52004517?v=4" width="100px;" style="border-radius:50%;"/><br />
+      <sub><b>bernardoruz</b></sub>
     </a>
   </td>
 <td align="center">
@@ -498,15 +584,28 @@ go build .
     </a>
   </td>
 <td align="center">
+    <a href="https://github.com/ramon-victor">
+      <img src="https://avatars.githubusercontent.com/u/13617054?v=4" width="100px;" style="border-radius:50%;"/><br />
+      <sub><b>ramon-victor</b></sub>
+    </a>
+  </td>
+<td align="center">
     <a href="https://github.com/vitorsilvalima">
       <img src="https://avatars.githubusercontent.com/u/9752658?v=4" width="100px;" style="border-radius:50%;"/><br />
       <sub><b>vitorsilvalima</b></sub>
     </a>
   </td>
+</tr><tr>
 <td align="center">
     <a href="https://github.com/Piahn">
       <img src="https://avatars.githubusercontent.com/u/132025108?v=4" width="100px;" style="border-radius:50%;"/><br />
       <sub><b>Piahn</b></sub>
+    </a>
+  </td>
+<td align="center">
+    <a href="https://github.com/eliasmeireles">
+      <img src="https://avatars.githubusercontent.com/u/13203692?v=4" width="100px;" style="border-radius:50%;"/><br />
+      <sub><b>eliasmeireles</b></sub>
     </a>
   </td>
 <td align="center">
@@ -515,35 +614,16 @@ go build .
       <sub><b>netrixken</b></sub>
     </a>
   </td>
-</tr><tr>
 <td align="center">
-    <a href="https://github.com/eliasmeireles">
-      <img src="https://avatars.githubusercontent.com/u/13203692?v=4" width="100px;" style="border-radius:50%;"/><br />
-      <sub><b>eliasmeireles</b></sub>
+    <a href="https://github.com/luizrgf2">
+      <img src="https://avatars.githubusercontent.com/u/71092163?v=4" width="100px;" style="border-radius:50%;"/><br />
+      <sub><b>luizrgf2</b></sub>
     </a>
   </td>
 <td align="center">
-    <a href="https://github.com/igortrinidad">
-      <img src="https://avatars.githubusercontent.com/u/13478652?v=4" width="100px;" style="border-radius:50%;"/><br />
-      <sub><b>igortrinidad</b></sub>
-    </a>
-  </td>
-<td align="center">
-    <a href="https://github.com/Alg0rix">
-      <img src="https://avatars.githubusercontent.com/u/53804949?v=4" width="100px;" style="border-radius:50%;"/><br />
-      <sub><b>Alg0rix</b></sub>
-    </a>
-  </td>
-<td align="center">
-    <a href="https://github.com/pedroafonso18">
-      <img src="https://avatars.githubusercontent.com/u/157052926?v=4" width="100px;" style="border-radius:50%;"/><br />
-      <sub><b>pedroafonso18</b></sub>
-    </a>
-  </td>
-<td align="center">
-    <a href="https://github.com/RuanAyram">
-      <img src="https://avatars.githubusercontent.com/u/16547662?v=4" width="100px;" style="border-radius:50%;"/><br />
-      <sub><b>RuanAyram</b></sub>
+    <a href="https://github.com/andreydruz">
+      <img src="https://avatars.githubusercontent.com/u/976438?v=4" width="100px;" style="border-radius:50%;"/><br />
+      <sub><b>andreydruz</b></sub>
     </a>
   </td>
 <td align="center">
@@ -554,27 +634,27 @@ go build .
   </td>
 </tr><tr>
 <td align="center">
-    <a href="https://github.com/andreydruz">
-      <img src="https://avatars.githubusercontent.com/u/976438?v=4" width="100px;" style="border-radius:50%;"/><br />
-      <sub><b>andreydruz</b></sub>
+    <a href="https://github.com/RuanAyram">
+      <img src="https://avatars.githubusercontent.com/u/16547662?v=4" width="100px;" style="border-radius:50%;"/><br />
+      <sub><b>RuanAyram</b></sub>
     </a>
   </td>
 <td align="center">
-    <a href="https://github.com/luizrgf2">
-      <img src="https://avatars.githubusercontent.com/u/71092163?v=4" width="100px;" style="border-radius:50%;"/><br />
-      <sub><b>luizrgf2</b></sub>
+    <a href="https://github.com/pedroafonso18">
+      <img src="https://avatars.githubusercontent.com/u/157052926?v=4" width="100px;" style="border-radius:50%;"/><br />
+      <sub><b>pedroafonso18</b></sub>
     </a>
   </td>
 <td align="center">
-    <a href="https://github.com/guna64">
-      <img src="https://avatars.githubusercontent.com/u/21063937?v=4" width="100px;" style="border-radius:50%;"/><br />
-      <sub><b>guna64</b></sub>
+    <a href="https://github.com/Alg0rix">
+      <img src="https://avatars.githubusercontent.com/u/53804949?v=4" width="100px;" style="border-radius:50%;"/><br />
+      <sub><b>Alg0rix</b></sub>
     </a>
   </td>
 <td align="center">
-    <a href="https://github.com/My-con">
-      <img src="https://avatars.githubusercontent.com/u/123265027?v=4" width="100px;" style="border-radius:50%;"/><br />
-      <sub><b>My-con</b></sub>
+    <a href="https://github.com/igortrinidad">
+      <img src="https://avatars.githubusercontent.com/u/13478652?v=4" width="100px;" style="border-radius:50%;"/><br />
+      <sub><b>igortrinidad</b></sub>
     </a>
   </td>
 <td align="center">
@@ -584,40 +664,40 @@ go build .
     </a>
   </td>
 <td align="center">
+    <a href="https://github.com/claytonhmagalhaess">
+      <img src="https://avatars.githubusercontent.com/u/47343472?v=4" width="100px;" style="border-radius:50%;"/><br />
+      <sub><b>claytonhmagalhaess</b></sub>
+    </a>
+  </td>
+</tr><tr>
+<td align="center">
+    <a href="https://github.com/gusnips">
+      <img src="https://avatars.githubusercontent.com/u/981265?v=4" width="100px;" style="border-radius:50%;"/><br />
+      <sub><b>gusnips</b></sub>
+    </a>
+  </td>
+<td align="center">
     <a href="https://github.com/jeffersonfelixdev">
       <img src="https://avatars.githubusercontent.com/u/3003222?v=4" width="100px;" style="border-radius:50%;"/><br />
       <sub><b>jeffersonfelixdev</b></sub>
     </a>
   </td>
-</tr><tr>
 <td align="center">
-    <a href="https://github.com/claytonhmagalhaess">
-      <img src="https://avatars.githubusercontent.com/u/47343472?v=4" width="100px;" style="border-radius:50%;"/><br />
-      <sub><b>claytonhmagalhaess</b></sub>
+    <a href="https://github.com/My-con">
+      <img src="https://avatars.githubusercontent.com/u/123265027?v=4" width="100px;" style="border-radius:50%;"/><br />
+      <sub><b>My-con</b></sub>
+    </a>
+  </td>
+<td align="center">
+    <a href="https://github.com/guna64">
+      <img src="https://avatars.githubusercontent.com/u/21063937?v=4" width="100px;" style="border-radius:50%;"/><br />
+      <sub><b>guna64</b></sub>
     </a>
   </td>
 <td align="center">
     <a href="https://github.com/paul-lestyo">
       <img src="https://avatars.githubusercontent.com/u/51690314?v=4" width="100px;" style="border-radius:50%;"/><br />
       <sub><b>paul-lestyo</b></sub>
-    </a>
-  </td>
-<td align="center">
-    <a href="https://github.com/luiis716">
-      <img src="https://avatars.githubusercontent.com/u/97978347?v=4" width="100px;" style="border-radius:50%;"/><br />
-      <sub><b>luiis716</b></sub>
-    </a>
-  </td>
-<td align="center">
-    <a href="https://github.com/lcsztl">
-      <img src="https://avatars.githubusercontent.com/u/120515628?v=4" width="100px;" style="border-radius:50%;"/><br />
-      <sub><b>lcsztl</b></sub>
-    </a>
-  </td>
-<td align="center">
-    <a href="https://github.com/dgattupalli696">
-      <img src="https://avatars.githubusercontent.com/u/219828309?v=4" width="100px;" style="border-radius:50%;"/><br />
-      <sub><b>dgattupalli696</b></sub>
     </a>
   </td>
 </tr></table>
@@ -627,6 +707,51 @@ go build .
 ## Clients
 
 - [wuzapi TypeScript / Node Client](https://github.com/gusnips/wuzapi-node)
+
+## Chat and contact change notifications
+
+For CRM/helpdesk integrations, subscribe to `Archive`, `Pin`, `Mute`, `Star`,
+`DeleteChat`, `ClearChat`, `MarkChatAsRead`, `DeleteForMe`, `Contact`, `PushName`,
+and `BusinessName`, or use `All`. Existing `All` subscribers receive these new
+event types. Delivery uses the existing webhook, RabbitMQ, or stdio path.
+Full-sync snapshot actions are excluded; these events report incremental changes
+and do not automatically rewrite WuzAPI's local message history.
+
+`WUZAPI_IGNORE_GROUP_EVENTS=true` filters group-scoped changes. With
+`WUZAPI_SKIP_CONTACTS=true`, `PushName` and `BusinessName` are normally absent
+because the no-op contact store does not report name changes; live `Contact`
+and chat-setting events can still be delivered. See
+[chat and contact event details](API.md#chat-and-contact-change-events).
+
+## Contact data minimization
+
+By default, whatsmeow stores each linked account's address book (saved contact
+names, push names, business names and redacted phones) and per-chat settings
+(muted, pinned, archived) as WhatsApp syncs them. Set `WUZAPI_SKIP_CONTACTS=true`
+or pass `-skipcontacts` to keep that data out of the database, for example to
+follow data minimization under privacy laws such as LGPD or GDPR. Direct and
+group messaging do not depend on the saved contact list.
+
+Both supplied Docker Compose and Swarm configurations forward
+`WUZAPI_SKIP_CONTACTS` to the application container, defaulting to `false`.
+Set it in the deployment environment (or the Compose `.env` file) before
+recreating the service.
+
+With the option enabled, `GET /user/contacts` returns an empty contact map.
+Names obtained from the saved contact store are unavailable; names supplied in
+live messages can still appear in events. Rows stored before the option was
+enabled are not removed. A `history` of 0 and `-skipmedia` separately disable
+application message-history writes and automatic incoming-media downloads;
+these settings do not redact webhooks, disable external event delivery, or
+remove existing data.
+
+**Status broadcasts:** with this option enabled, sending to `status@broadcast`
+with WhatsApp privacy set to all contacts or a contact-exclusion list cannot
+resolve recipients from the discarded address book. The recipient list can
+contain only the linked account itself, so a successful send does not mean its
+contacts received the status. Keep contact storage enabled if you rely on these
+status audiences. An explicit WhatsApp status-privacy whitelist is resolved
+separately by whatsmeow.
 
 ## Pairing history sync
 
