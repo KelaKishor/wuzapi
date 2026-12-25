@@ -488,6 +488,15 @@ func (ss *stdioServer) routeRequest(req *jsonRpcRequest) {
 		}
 		httpPath = "/user/lid/" + url.PathEscape(jid)
 
+	case "user.pn":
+		httpMethod = "GET"
+		lid, ok := req.Params["lid"].(string)
+		if !ok || !validateSinglePathSegment(lid) || !validPNLookupLID.MatchString(lid) {
+			ss.sendError(req.ID, 400, "missing or invalid lid parameter")
+			return
+		}
+		httpPath = "/user/pn/" + url.PathEscape(lid)
+
 	// Status
 	case "status.set.text":
 		httpMethod = "POST"
@@ -610,7 +619,7 @@ func (ss *stdioServer) routeRequest(req *jsonRpcRequest) {
 	case "group.stats":
 		httpMethod = "GET"
 		httpPath = "/group/stats"
-		httpPath += stdioQuery(req.Params, "groupJID", "days")
+		httpPath += stdioQuery(req.Params, "groupJID", "days", "tz")
 
 	// Webhook management
 	case "webhook.get":

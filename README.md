@@ -12,6 +12,17 @@ Whatsmeow does not use Puppeteer on headless Chrome, nor an Android emulator. It
 **Using this software in violation of WhatsApp’s Terms of Service can get your number banned**:  
 Be very careful—do not use this to send SPAM or anything similar. Use at your own risk. If you need to develop something for commercial purposes, contact a WhatsApp global solution provider and sign up for the WhatsApp Business API service instead.
 
+## Sponsor: Unipile
+
+<a href="https://www.unipile.com/communication-api/messaging-api/whatsapp-api/?utm_source=partner&amp;utm_medium=referral&amp;utm_campaign=wuzapi">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./docs/sponsors/unipile-banner-whatsapp-dark.png">
+    <img src="./docs/sponsors/unipile-banner-whatsapp-light.png" alt="Unipile — hosted WhatsApp API">
+  </picture>
+</a>
+
+**Hosted WhatsApp API and MCP, no server to set up.** Connect your users' WhatsApp accounts by QR code, then send and receive messages through one API. Unipile runs the sessions and infrastructure for you. LinkedIn, email and calendar also available. GDPR, SOC 2 Type II. **[Try it free for 7 days →](https://www.unipile.com/communication-api/messaging-api/whatsapp-api/?utm_source=partner&utm_medium=referral&utm_campaign=wuzapi)**
+
 ## Available endpoints
 
 * **Session:** Connect, disconnect, and log out from WhatsApp. Retrieve connection status and QR codes for scanning.
@@ -364,6 +375,10 @@ When enabled:
 * Events will include the userId and instanceName
 * This works alongside webhook configurations - events will be sent to both RabbitMQ and any configured webhooks
 * The integration is global and affects all instances
+
+WuzAPI tries to connect once during startup. If that attempt fails or the
+connection later drops, it retries in the background after 3 seconds, doubling
+the delay up to 60 seconds. Events missed during an outage are not replayed.
 
 ### Webhook TLS verification
 
@@ -722,6 +737,20 @@ and do not automatically rewrite WuzAPI's local message history.
 because the no-op contact store does not report name changes; live `Contact`
 and chat-setting events can still be delivered. See
 [chat and contact event details](API.md#chat-and-contact-change-events).
+
+## Disappearing messages
+
+WhatsApp hides a message in a chat with a disappearing-message timer only when
+the sender stamps the timer on it. Set `WUZAPI_RESPECT_DISAPPEARING_MESSAGES=true`
+to have WuzAPI do that. It learns each chat's timer per account from group info
+events, history sync, ephemeral setting messages and the context of messages seen
+in the chat (including your own, sent from another device), stores it in the
+database (`disappearing_chats`, kept per WuzAPI user and per linked WhatsApp account, so a different number paired later never inherits them), and adds it to text, media, contact, location,
+poll and similar messages sent there, keeping any quote or mention already set.
+Chats WuzAPI has not learnt a timer for are sent as before: there is no default
+timer. A timer change or switching it off is followed once WuzAPI sees it, including a change made through `/group/ephemeral`; an
+older setting never overrides a newer one. It is off by default, and while off
+nothing is learnt, stored or stamped. Rows are deleted with the user.
 
 ## Contact data minimization
 
