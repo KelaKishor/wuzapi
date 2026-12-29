@@ -159,6 +159,19 @@ maintenance. Existing distinct tokens are preserved byte for byte. Authenticatio
 rejects empty and whitespace-only credentials, including legacy entries in cache.
 Concurrent user creation and token edits that collide return HTTP `409`.
 
+#### User token comparison upgrade
+
+Migration 20 sets PostgreSQL `users.token` to `COLLATE "C"` for bytewise
+comparison. PostgreSQL locks the table while rebuilding the unique index.
+Plan a maintenance window for large installations. SQLite keeps its existing
+binary comparison. Neither database requires token rotation or re-pairing.
+
+New and replacement user tokens must be valid UTF-8 without NUL and at most
+1024 bytes after trimming surrounding whitespace. Existing longer credentials
+and SQLite tokens containing NUL are recognized at startup and still require
+an exact match. Omit `token` when editing other settings. During a rolling
+upgrade, avoid creating oversized credentials through older instances.
+
 #### Optional Settings
 
 ```
@@ -379,6 +392,31 @@ When enabled:
 WuzAPI tries to connect once during startup. If that attempt fails or the
 connection later drops, it retries in the background after 3 seconds, doubling
 the delay up to 60 seconds. Events missed during an outage are not replayed.
+
+### Production session alerts
+
+Starting with WuzAPI 1.1.3, subscribe to `AccountReachoutTimelock`, `StreamReplaced`
+and `LoggedOut` alongside your usual events. `All` already includes them.
+Upgrading preserves existing subscriptions, so a session subscribed only to
+`Message` will still receive only message events.
+
+1. Read `GET /webhook` and keep the current `data.webhook` URL and `data.subscribe` entries.
+2. Send `PUT /webhook` with that URL, `active` set to `true` and the complete list in
+   `events`. A nonempty list replaces the previous subscriptions. For example,
+   a session already receiving messages and read receipts could use this body.
+
+```json
+{
+  "webhook": "https://example.net/webhook",
+  "events": ["Message", "ReadReceipt", "AccountReachoutTimelock", "StreamReplaced", "LoggedOut"],
+  "active": true
+}
+```
+
+If you pass `Subscribe` to `POST /session/connect`, include the same events there.
+When WhatsApp reports an active reachout restriction, pause outreach and review
+the [event details](API.md#webhook). WuzAPI logs the notification at WARN even
+without a subscription. A logout may occur before the webhook reaches you.
 
 ### Webhook TLS verification
 

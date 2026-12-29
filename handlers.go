@@ -27,7 +27,6 @@ import (
 	"github.com/rs/zerolog/log"
 	"github.com/vincent-petithory/dataurl"
 	"go.mau.fi/whatsmeow"
-	waBinary "go.mau.fi/whatsmeow/binary"
 
 	"go.mau.fi/whatsmeow/proto/waCommon"
 	"go.mau.fi/whatsmeow/proto/waE2E"
@@ -161,7 +160,7 @@ func (s *server) authalice(next http.Handler) http.Handler {
 		if token == "" {
 			token = strings.Join(r.URL.Query()["token"], "")
 		}
-		if strings.TrimSpace(token) == "" {
+		if !s.acceptsUserToken(token) {
 			s.Respond(w, r, http.StatusUnauthorized, errors.New("unauthorized"))
 			return
 		}
@@ -2471,27 +2470,10 @@ func (s *server) SendButtons() http.HandlerFunc {
 			interactiveMsg.Header.Title = proto.String(t.Title)
 		}
 
-		finalMsg := &waE2E.Message{InteractiveMessage: interactiveMsg}
-
-		// WhatsApp requires these business nodes to render interactive buttons.
-		extraNodes := []waBinary.Node{{
-			Tag: "biz",
-			Content: []waBinary.Node{{
-				Tag:   "interactive",
-				Attrs: waBinary.Attrs{"type": "native_flow", "v": "1"},
-				Content: []waBinary.Node{{
-					Tag:   "native_flow",
-					Attrs: waBinary.Attrs{"v": "9", "name": "mixed"},
-				}},
-			}},
-		}}
-
-		if envelope != "original" {
-			finalMsg, extraNodes, err = buildButtonEnvelope(interactiveMsg, envelope, t.Title)
-			if err != nil {
-				s.Respond(w, r, http.StatusInternalServerError, err)
-				return
-			}
+		finalMsg, extraNodes, err := buildButtonEnvelope(interactiveMsg, envelope, t.Title)
+		if err != nil {
+			s.Respond(w, r, http.StatusInternalServerError, err)
+			return
 		}
 
 		resp, err := sendMessageWithRecovery(txtid, client, context.Background(), recipient, finalMsg,
@@ -2520,6 +2502,16 @@ func (s *server) SendButtons() http.HandlerFunc {
 		})
 		s.Respond(w, r, http.StatusOK, string(responseJSON))
 	}
+}
+
+// whatsmeow unwraps DocumentWithCaptionMessage and adds the list's <biz>
+// node. Adding a second one via AdditionalNodes causes server error 479.
+func buildListEnvelope(list *waE2E.ListMessage, id string) (*waE2E.Message, whatsmeow.SendRequestExtra) {
+	return &waE2E.Message{
+		DocumentWithCaptionMessage: &waE2E.FutureProofMessage{
+			Message: &waE2E.Message{ListMessage: list},
+		},
+	}, whatsmeow.SendRequestExtra{ID: id}
 }
 
 // SendList
@@ -2747,53 +2739,18 @@ func (s *server) SendList() http.HandlerFunc {
 			listMsg.ContextInfo.IsForwarded = proto.Bool(true)
 		}
 
-		// ── 6. Wrap in DocumentWithCaptionMessage > FutureProofMessage ───────
-		//
-		// WRONG (old):  ViewOnceMessage > FutureProofMessage > ListMessage
-		// CORRECT:      DocumentWithCaptionMessage > FutureProofMessage > ListMessage
-		//
-		// Without the correct wrapper the list message does not render on the
-		// recipient's device and arrives as plain text or is silently dropped.
+		// ── 6. Send the wrapped list ─────────────────────────────────────────
 
-		finalMsg := &waE2E.Message{
-			DocumentWithCaptionMessage: &waE2E.FutureProofMessage{
-				Message: &waE2E.Message{ListMessage: listMsg},
-			},
-		}
-
-		// ── 7. Extra binary nodes ────────────────────────────────────────────
-		//
-		// Lists require: biz > list(type="product_list", v="2")
-		// Without this node the WhatsApp server does not process the message
-		// as an interactive list.
-
-		extraNodes := []waBinary.Node{{
-			Tag: "biz",
-			Content: []waBinary.Node{{
-				Tag: "list",
-				Attrs: waBinary.Attrs{
-					"type": "product_list",
-					"v":    "2",
-				},
-			}},
-		}}
-
-		// ── 8. Send ──────────────────────────────────────────────────────────
-
+		finalMsg, extra := buildListEnvelope(listMsg, msgid)
 		resp, err := sendMessageWithRecovery(txtid, clientManager.GetWhatsmeowClient(txtid),
-			context.Background(), recipient, finalMsg,
-			whatsmeow.SendRequestExtra{
-				ID:              msgid,
-				AdditionalNodes: &extraNodes,
-			},
-		)
+			context.Background(), recipient, finalMsg, extra)
 		if err != nil {
 			s.Respond(w, r, http.StatusInternalServerError,
 				fmt.Errorf("error sending message: %v", err))
 			return
 		}
 
-		// ── 9. History & events ──────────────────────────────────────────────
+		// ── 7. History & events ──────────────────────────────────────────────
 
 		historyStr := r.Context().Value("userinfo").(Values).Get("History")
 		historyLimit, _ := strconv.Atoi(historyStr)
@@ -2803,7 +2760,7 @@ func (s *server) SendList() http.HandlerFunc {
 		userID := r.Context().Value("userinfo").(Values).Get("Id")
 		s.publishSentMessageEvent(token, userID, txtid, recipient, msgid, finalMsg, resp.Timestamp)
 
-		// ── 10. Response ─────────────────────────────────────────────────────
+		// ── 8. Response ─────────────────────────────────────────────────────
 
 		responseJSON, _ := json.Marshal(map[string]interface{}{
 			"Details":   "Sent",
@@ -5947,6 +5904,11 @@ func (s *server) AddUser() http.HandlerFunc {
 			return
 		}
 
+		if !validTokenFormat(user.Token) {
+			s.respondAdminError(w, http.StatusBadRequest, invalidTokenMessage)
+			return
+		}
+
 		log.Debug().Bool("proxy_config_provided", user.ProxyConfig != nil).Bool("s3_enabled", user.S3Config.Enabled).Msg("Received user configuration")
 
 		// Set defaults only if nil
@@ -6173,14 +6135,28 @@ func (s *server) EditUser() http.HandlerFunc {
 			return
 		}
 
-		if user.Token != "" {
+		_, echoedLegacyToken := s.legacyTokens[user.Token]
+		if echoedLegacyToken {
+			// Treat an unchanged legacy credential as omitted. Rewriting it
+			// could undo a concurrent rotation.
+			var current string
+			if err := s.db.Get(&current, "SELECT token FROM users WHERE id=$1", userID); err != nil {
+				s.respondAdminError(w, http.StatusInternalServerError, "database error")
+				return
+			}
+			if current != user.Token {
+				s.respondAdminError(w, http.StatusBadRequest, invalidTokenMessage)
+				return
+			}
+			user.Token = ""
+		} else if user.Token != "" {
 			user.Token = strings.TrimSpace(user.Token)
 			if user.Token == "" {
-				s.respondWithJSON(w, http.StatusBadRequest, map[string]interface{}{
-					"code":    http.StatusBadRequest,
-					"error":   "token cannot be empty",
-					"success": false,
-				})
+				s.respondAdminError(w, http.StatusBadRequest, "token cannot be empty")
+				return
+			}
+			if !validTokenFormat(user.Token) {
+				s.respondAdminError(w, http.StatusBadRequest, invalidTokenMessage)
 				return
 			}
 		}
@@ -6281,6 +6257,12 @@ func (s *server) EditUser() http.HandlerFunc {
 
 		// If no fields to update, return early
 		if argIndex == 1 {
+			if echoedLegacyToken {
+				s.respondWithJSON(w, http.StatusOK, map[string]interface{}{
+					"code": http.StatusOK, "message": "user updated successfully", "success": true,
+				})
+				return
+			}
 			s.respondWithJSON(w, http.StatusBadRequest, map[string]interface{}{
 				"code":    http.StatusBadRequest,
 				"error":   "no fields to update",

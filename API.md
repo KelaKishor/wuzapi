@@ -71,7 +71,7 @@ Response:
 
 *POST /admin/users*
 
-Adds a new user. A token must contain a non-whitespace value. Leading and trailing whitespace is removed on creation and token edits. Tokens are unique across all users: a duplicate token returns `409 Conflict`, including concurrent requests. Blank credentials return `401 Unauthorized` on user endpoints even when a legacy database/cache entry exists.
+Adds a new user. A token must contain a non-whitespace value. Leading and trailing whitespace is removed on creation and token edits. New and replacement tokens must be valid UTF-8 without NUL and at most 1024 bytes after trimming. Invalid values return `400`. Existing longer tokens remain usable. Tokens are unique across all users: a duplicate token returns `409 Conflict`, including concurrent requests. Blank credentials return `401 Unauthorized` on user endpoints even when a legacy database/cache entry exists.
 
 Example Request:
 ```
@@ -135,7 +135,7 @@ If you omit `proxyConfig` or `s3Config`, the user will be created without proxy 
 
 `PUT /admin/users/{id}` applies a partial admin update. Omit `token` to keep it
 unchanged; a nonempty token value is trimmed and must not consist only of
-whitespace. Reusing another user's token returns `409 Conflict`, and none of the
+whitespace. Replacement tokens follow the same byte limit and format as new tokens. Reusing another user's token returns `409 Conflict`, and none of the
 other requested fields are applied. Keeping the user's own token is allowed.
 A successful token rotation invalidates the account's cached credentials, so the
 previous token is rejected immediately on subsequent requests.
@@ -296,6 +296,18 @@ curl -s -X POST -H 'Authorization: {{WUZAPI_ADMIN_TOKEN}}' http://localhost:8080
 ---
 
 ## Webhook
+
+For production sessions, keep the events you already use and add these alerts
+with [the webhook update example](README.md#production-session-alerts).
+`All` includes all three. Subscribing only to `Message` excludes them.
+
+* `AccountReachoutTimelock` reports a WhatsApp outreach restriction. The event
+  may include `enforcement_type`, `is_active` and `time_enforcement_ends`.
+  Pause outreach when active. Delivery before logout is not guaranteed.
+* `StreamReplaced` indicates another connection replaced this stream.
+  Check whether multiple instances are using the same session.
+* `LoggedOut` indicates the session ended. Stop automatic send retries and
+  check `GET /session/status` before reconnecting or pairing again.
 
 The following _webhook_ endpoints are used to get or set the webhook that will be called whenever a message or event is received. Available event types are:
 
